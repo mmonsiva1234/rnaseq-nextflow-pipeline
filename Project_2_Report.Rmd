@@ -1,0 +1,737 @@
+# Project 2: RNA-seq Analysis 
+
+##### Load Libraries
+```{r echo=FALSE,include=FALSE}
+ BiocManager::install("GSEABase")
+```
+
+```{r echo=FALSE,include=FALSE}
+library(DESeq2)
+library(tidyverse)
+library(pheatmap)
+library(fgsea)
+library(ggplot2)
+library(GSEABase)
+library(ggplot2)
+library(dplyr)
+```
+
+```{r echo=FALSE, include=FALSE}
+getwd()
+setwd("/projectnb/bf528/students/monsivam/project-2-monsivam")
+
+# Verify that the directory has the files you expect
+list.files()
+```
+```{r echo=FALSE}
+# Create your sample info table
+coldata <- data.frame(
+  sample = c("control_rep1", "control_rep2", "control_rep3",
+             "exp_rep1", "exp_rep2", "exp_rep3"),
+  condition = c("control", "control", "control",
+                "experimental", "experimental", "experimental"),
+  replicate = c(1, 2, 3, 1, 2, 3)
+)
+
+# Save it as a CSV file
+write.csv(coldata, "coldata.csv", row.names = FALSE)
+
+# Check that the file was written correctly
+read.csv("coldata.csv")
+```
+
+##### Load Counts Matrix
+```{r echo=FALSE}
+cts_df <- read.delim("merged_counts.csv", row.names = 1, check.names = FALSE)
+
+# Convert to numeric matrix
+cts <- as.matrix(cts_df)
+storage.mode(cts) <- "numeric"
+
+# Check structure
+str(cts)
+head(cts)
+```
+
+##### Load Sample Information
+```{r echo=FALSE}
+coldata <- read.csv("coldata.csv", row.names = 1)
+coldata
+```
+
+##### Check columns of count match row names of coldata
+```{r echo=FALSE}
+all(colnames(cts) == rownames(coldata))
+```
+
+##### Filtering the counts matrix
+```{r echo=FALSE}
+n_before <- nrow(cts)
+keep <- rowSums(cts >= 10) >= 2
+filtered_counts <- cts[keep, ]
+n_after <- nrow(filtered_counts)
+
+filter_summary <- tibble(
+  Metric = c("Genes before filtering", "Genes after filtering", "Genes removed"),
+  Count = c(n_before, n_after, n_before - n_after)
+)
+filter_summary
+
+# Save filtered counts matrix
+write.csv(filtered_counts, file = "filtered_counts.csv", quote = FALSE)
+
+# Save the summary table
+write.csv(filter_summary, file = "filter_summary.csv", row.names = FALSE, quote = FALSE)
+
+```
+
+**Table 1. Summary of gene filtering results prior to differential expression analysis.** 
+The table shows the total number of genes before and after filtering using the read count threshold. The read count threshold removed genes with fewer than 10 read counts in at least two samples. 
+
+### Plot Count Distribution
+
+```{r echo=FALSE}
+library(tidyverse)
+library(patchwork)
+
+# Convert counts to long format (before filtering)
+cts_long <- as_tibble(cts, rownames = "gene") %>%
+  pivot_longer(-gene, names_to = "Sample", values_to = "Count")
+
+# Convert filtered counts to long format (after filtering)
+filtered_long <- as_tibble(filtered_counts, rownames = "gene") %>%
+  pivot_longer(-gene, names_to = "Sample", values_to = "Count")
+
+# Plot 1: Counts before filtering
+p1 <- ggplot(cts_long, aes(x = log10(Count + 1))) +
+  geom_histogram(bins = 50, fill = "#d95f02", alpha = 0.7) +
+  theme_minimal() +
+  labs(
+    title = "Distribution of Counts Before Filter",
+    x = "log10(Counts + 1)",
+    y = "Number of Genes"
+  )
+
+# Plot 2: Counts after filtering
+p2 <- ggplot(filtered_long, aes(x = log10(Count + 1))) +
+  geom_histogram(bins = 50, fill = "#1b9e77", alpha = 0.7) +
+  theme_minimal() +
+  labs(
+    title = "Distribution of Counts After Filter",
+    x = "log10(Counts + 1)",
+    y = "Number of Genes"
+  )
+
+# Combine the two plots and add caption
+(p1 + p2) +
+  plot_annotation(
+  ) &
+  theme(
+    plot.caption = element_text(
+      hjust = 0.5,  # center the caption
+      face = "bold",
+      size = 12
+    )
+  )
+
+```
+
+**Figure 1. Distribution of Counts Before Filter.** The majority of genes has low read counts of zero, showing limited expression across samples prior to filtering. 
+
+**Figure 2. Distribution of Counts After Filter.** The filtered dataset indicates a more even distirbution centered around highly expressed genes used for further downstream analysis. 
+
+```{r echo=FALSE}
+# Clean up column names in filtered_counts
+colnames(filtered_counts) <- gsub(".Aligned.sortedByCoord.out", "", colnames(filtered_counts))
+
+# Double-check alignment now
+colnames(filtered_counts)
+rownames(coldata)
+
+# Reorder coldata to match filtered_counts columns
+coldata <- coldata[colnames(filtered_counts), ]
+
+# Verify that everything matches
+all(colnames(filtered_counts) == rownames(coldata))
+
+```
+
+##### Create Deseq2 datset objects 
+```{r echo=FALSE}
+
+dds <- DESeqDataSetFromMatrix(
+  countData = round(filtered_counts),
+  colData = coldata,
+  design = ~ condition
+)
+```
+
+##### Extract results for experimental vs control
+```{r echo=FALSE}
+dds <- DESeq(dds)
+res <- results(dds, contrast = c("condition", "experimental", "control"))
+
+# Order by adjusted p-value
+resOrdered <- res[order(res$padj), ]
+
+# Convert to tibble
+res_tbl <- as_tibble(resOrdered, rownames = "gene")
+top10 <- res_tbl %>%
+  slice_min(order_by = padj, n = 10, with_ties = FALSE) 
+# Preview
+res_tbl
+```
+**Table 2. Summary of differential expression results for all analyzed genes.** 
+This table list all 20,123 genes that were analyzed using DESeq2 after the filtering and normalization. Each row represents a gene with the corresponding mean normalized expression (baseMean), log fold change (log2FoldChange), standard error (IFcSE), statistical test (stat), raw p-value (pvalue), and Benjamini-Hochberg p-value (padj). These results provide a overview of expression changes between the experimental and control conditions based on an adjusted p-value threshold of 0.05. 
+
+### Top 10 genes from the DESeq2
+```{r echo=FALSE}
+
+# Load your gene ID-to-name file
+# Load gene mapping
+id2name <- read.delim("gene_id_to_name.txt", header = FALSE, sep = "\t",
+                      col.names = c("gene_id", "gene_name"))
+
+# Remove version numbers
+res_tbl <- res_tbl %>%
+  mutate(gene_id = gsub("\\.\\d+$", "", gene))
+id2name <- id2name %>%
+  mutate(gene_id = gsub("\\.\\d+$", "", gene_id))
+
+# Merge DESeq2 results
+res_named <- left_join(res_tbl, id2name, by = "gene_id")
+
+# Display pvalues in scientific notation
+res_named <- res_named %>%
+  mutate(pvalue = formatC(pvalue, format = "e", digits = 2),
+         padj = formatC(padj, format = "e", digits = 2))
+
+# Top 10 genes
+top10_named <- res_named %>%
+  slice_min(order_by = as.numeric(padj), n = 10, with_ties = FALSE) %>%
+  dplyr::select(gene_id, gene_name, baseMean, log2FoldChange, lfcSE, stat, pvalue, padj)
+
+
+knitr::kable(
+  top10_named,
+  caption = "Top 10 Differentially Expressed Genes with Gene Names",
+  digits = 3,
+  align = c("l", "l", "r", "r", "r", "r", "r", "r")
+) %>%
+  kableExtra::kable_styling(full_width = FALSE, position = "center", font_size = 13) %>%
+  kableExtra::column_spec(6, width = "2.5cm") %>%  # stat
+  kableExtra::column_spec(7, width = "3.5cm")      # pvalue
+```
+
+**Table 3. Top 10 differentially expressed genes with annotated gene name.** 
+This table shows the top 10 differentially expressed genes ranked by adjusted p-value (padj) after mapping Ensembl gene identifiers to the corresponding gene name. The following columns show the Ensembl gene identifier (gene_id), gene name (gene_name), mean normalized expression (baseMean), log2 fold change (log2FoldChange), standard error (lfcSE), Wald statistics (stat), raw p-value (pvalue), and the Benjamini-Hochberg adjusted p-value (padj). Positive log2 fold change indiciate genes upregulated in TYK2 knockout samples, and the negative values represent downregulation of the control samples. 
+
+##### Choose a padj threshold and report the number of significant genes at this threshold
+```{r echo=FALSE}
+# Choose your adjusted p-value threshold
+# you can also try 0.01 for more stringent filtering
+padj_thresh <- 0.05
+
+# Filter results below threshold
+sig_res <- res_named %>%
+  filter(!is.na(padj) & as.numeric(padj) < padj_thresh)
+
+# Count how many significant genes you have
+n_sig <- nrow(sig_res)
+cat("Number of significant genes at padj <", padj_thresh, ":", n_sig, "\n")
+
+```
+
+##### Create a list of DAVID or ENRICHR analysis
+```{r echo=FALSE}
+# Use gene_name if available, otherwise fall back to gene_id
+deg_for_enrich <- sig_res %>%
+  mutate(symbol = ifelse(!is.na(gene_name) & gene_name != "", gene_name, gene_id)) %>%
+  pull(symbol) %>%
+  unique()
+
+# Preview first few
+head(deg_for_enrich)
+
+# Save list to a plain text file
+writeLines(deg_for_enrich, "DEG_symbols_for_enrichment.txt")
+
+cat("File 'DEG_symbols_for_enrichment.txt' created with", length(deg_for_enrich), "genes.\n")
+```
+
+### FGSEA Analysis 
+```{r echo=FALSE}
+rank_tbl <- res_named %>%
+  mutate(symbol = ifelse(!is.na(gene_name) & gene_name != "", gene_name, gene_id)) %>%
+  filter(!is.na(log2FoldChange)) %>%
+  group_by(symbol) %>%
+  slice_max(order_by = abs(log2FoldChange), n = 1, with_ties = FALSE) %>%
+  ungroup()
+
+# Create a named numeric vector for fgsea
+ranks <- setNames(rank_tbl$log2FoldChange, rank_tbl$symbol)
+
+# Sort in descending order (most upregulated first)
+ranks <- sort(ranks, decreasing = TRUE)
+
+length(ranks)
+head(ranks)
+
+```
+
+##### Top enriched pathways identified by Gene Set Enrichment Analysis (GSEA) results using the FGSEA method
+```{r echo=FALSE}
+library(fgsea)
+library(dplyr)
+library(tibble)
+
+# Read in the pathway file and rankings
+gmt_file <- "c2.cp.v2025.1.Hs.symbols.gmt"
+gsc <- getGmt(gmt_file)
+pathways <- geneIds(gsc)
+
+set.seed(123)
+
+# Run FGSEA with multilevel method (no nperm needed)
+fgsea_res <- fgseaMultilevel(
+  pathways = pathways,
+  stats = ranks,
+  minSize = 15,
+  maxSize = 500
+)
+
+# Arrange by adjusted p-value
+fgsea_res <- fgsea_res %>%
+  arrange(padj)
+
+# View top results
+head(fgsea_res)
+
+# Convert list columns to character before saving
+fgsea_res_clean <- fgsea_res %>%
+  mutate(
+    leadingEdge = sapply(leadingEdge, paste, collapse = ",")
+  )
+
+# Save results as CSV
+write.csv(fgsea_res_clean, "fgsea_results.csv", row.names = FALSE)
+
+```
+**Table 4. Top enriched pathways identified by Gene Set Enrichment Analysis (GSEA) results using the FGSEA method.**
+The table shows the top 6 significantly enriched pathways from the FGSEA analysis using the C2 Canonical Pathways MSigDB v2025.1 and gene ranking on log2 fold change from DESeq2. Each row is a pathway that has the following nominal p-value (pval), Benjamini-Hochberg adjusted p-value (padj), log2 standard error (log2err), enrichment score (ES), normalized enrichment score (NES),pathways size of number of genes included (size) and core genes that contributed most strongly to the enrichment signal (leadingEdge). 
+
+```{r echo=FALSE}
+
+
+# Read the Enrichr results table
+enrichr_res <- read_delim("faee9052-fec3-4cf5-833e-80bbd5c93e8f.txt", delim = "\t", trim_ws = TRUE)
+
+# Inspect columns
+colnames(enrichr_res)
+
+# Filter significant pathways and select top 10
+top_enrichr <- enrichr_res %>%
+  filter(`Adjusted P-value` < 0.05) %>%
+  arrange(`Adjusted P-value`) %>%
+  slice_head(n = 10) %>%
+  mutate(
+    Name = fct_reorder(Term, -log10(`Adjusted P-value`)),
+    negLogPadj = -log10(`Adjusted P-value`)
+  )
+
+# Plot
+ggplot(top_enrichr, aes(x = Name, y = negLogPadj, fill = negLogPadj)) +
+  geom_col() +
+  coord_flip() +
+  scale_fill_gradient(low = "#FEE08B", high = "#D73027") +
+  labs(
+    title = "Top Enriched KEGG Pathways (Enrichr)",
+    subtitle = "Adjusted P-value < 0.05",
+    x = NULL,
+    y = expression(-log[10](Adjusted~P~value))
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    plot.margin = margin(10, 50, 10, 10)
+  )
+
+```
+
+**Figure 3. Top enriched KEGG pathway identified by Enrichr.**
+The bar plot shows the top 10 significantly enriched KEGG pathways using the list of differentially expressed genes from the Enrichr database. Pathways are ranked by the -log10 adjusted p-value associated with color intensity reflecting the statistical significance by darker shade indicating stronger enrichment. The top pathways are Maturity Onset Diabetes of the Young followed by ECM-receptor interaction. 
+
+```{r fig.width=11, fig.height=6, echo=FALSE}
+alpha <- 0.05
+
+top_fgsea <- fgsea_res %>%
+  filter(padj < alpha) %>%
+  slice_max(order_by = abs(NES), n = 10) %>%
+  mutate(
+    pathway = fct_reorder(pathway, NES),
+    logPadj = -log10(padj)  # convert padj for color scale
+  )
+
+ggplot(top_fgsea, aes(x = pathway, y = NES, fill = NES > 0)) +
+  geom_col(show.legend = FALSE) +
+  geom_text(aes(label = ifelse(NES > 0, "Up", "Down")),
+            hjust = ifelse(top_fgsea$NES > 0, -0.1, 1.1),
+            color = "black",
+            size = ifelse(top_fgsea$NES > 0, 3, 2.5)) +   # smaller for Down
+  coord_flip() +
+  scale_fill_manual(values = c("TRUE" = "#1b9e77",   # Green for Upregulated
+                               "FALSE" = "#d73027")) + # Red for Downregulated
+  labs(
+    title = "Top Enriched C2 Canonical Pathways (FGSEA)",
+    subtitle = paste("Adjusted p-value <", alpha),
+    x = NULL,
+    y = "Normalized Enrichment Score (NES)"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    plot.margin = margin(10, 50, 10, 10)
+  )
+
+```
+
+**Figure 4. Top enriched C2 Canonical Pathways identified by FGSEA.**
+The bar plot illustrates the top 10 significantly enriched pathways identified through the Gene Set Enrichment Analysis (GSEA) using the C2 Canonical Pathways gene set from MSigDB. Pathways are ranked by the normalized enrichment scores (NES), with positive NES values indicated by green bars show the upregulated pathways. The negative NES values indicated by red bars shows downregulated pathways in the experimental condition.
+
+### RNAseq Quality Control Plots 
+```{r, message=FALSE, warning=FALSE, results='hide', echo=FALSE}
+# Load libraries
+library(DESeq2)
+library(pheatmap)
+library(ggplot2)
+library(RColorBrewer)
+
+# Regularized log transformation (normalization)
+rld <- rlog(dds, blind = FALSE)
+
+# Extract normalized counts and optionally save
+norm_counts <- assay(rld)
+write.csv(norm_counts, "normalized_counts_rlog.csv")
+
+# ---- PCA PLOT ----
+# Create PCA data frame
+pca_data <- plotPCA(rld, intgroup = "condition", returnData = TRUE)
+percentVar <- round(100 * attr(pca_data, "percentVar"))
+
+# Plot PCA with ggplot
+ggplot(pca_data, aes(x = PC1, y = PC2, color = condition)) +
+  geom_point(size = 4) +
+  labs(
+    title = "PCA of RNA-seq Samples (rlog normalized)",
+    x = paste0("PC1: ", percentVar[1], "% variance"),
+    y = paste0("PC2: ", percentVar[2], "% variance")
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+
+# ---- SAMPLE-TO-SAMPLE DISTANCE HEATMAP ----
+# Compute Euclidean distances between samples
+sample_dists <- dist(t(assay(rld)))
+
+# Convert to matrix for plotting
+sample_dist_matrix <- as.matrix(sample_dists)
+rownames(sample_dist_matrix) <- colnames(rld)
+colnames(sample_dist_matrix) <- colnames(rld)
+
+# Show first few rows of the sample distance matrix as a formatted table
+library(knitr)
+library(kableExtra)
+
+# Display nicely formatted matrix
+sample_dist_matrix %>%
+  as.data.frame() %>%
+  rownames_to_column("Sample") %>%
+  kable(
+    caption = "Sample-to-Sample Euclidean Distance Matrix (rlog normalized)",
+    digits = 3,
+    align = "c"
+  ) %>%
+  kable_styling(full_width = FALSE, position = "center", font_size = 12)
+
+# Optional: define color palette
+heat_colors <- colorRampPalette(rev(brewer.pal(9, "Blues")))(255)
+
+# Plot heatmap of sample-to-sample distances
+pheatmap(sample_dist_matrix,
+         clustering_distance_rows = sample_dists,
+         clustering_distance_cols = sample_dists,
+         col = heat_colors,
+         main = "Sample-to-Sample Distance Matrix (rlog normalized)")
+```
+
+**Figure 5. Principle Component Analysis (PCA) of RNA-seq samples following rlog normalization.**
+This plot shows the distribution of RNA-seq samples after regularized log (rlog) normalization based on the top top components of gene expression variance. Principle Component 1 (PC1) explains 85% of the variance, while Principle Component 2 (PC2) accounts for 10% of the variance. The samples are colored by condition with the control sample in red and the experimental samples in blue. There is a clear separation in the graph indicating transcriptional differences between the experimental and control group. 
+
+**Figure 6. Sample-to-sample distant heatmap of RNA-seq after rlog normalization.**
+This heatmap visualized the distances between all RNA-seq samples following the regularized log (rlog) normalization, provides an overview of sample similarity based on gene expresssion profiles. The darker blue squared represent a greater similarity, while the lighter color squares indicate a higher dissimilarity. This plot shows that the replicates from the same condition either control or experimental are clustered closely together and show clear separation. 
+
+##### Quick check before you knit
+```{r echo=FALSE}
+library(dplyr)
+exists("ranks")
+is.numeric(ranks)
+```
+
+### Volcano Plot, Replicate Figure 3C 
+```{r echo=FALSE}
+# Load libraries
+# Load required packages
+library(dplyr)
+library(ggplot2)
+library(ggrepel)
+
+# FDR threshold
+alpha <- 0.01
+
+# Prepare volcano data
+volcano_df <- res_tbl %>%
+  mutate(
+    status = case_when(
+      padj < alpha & log2FoldChange > 0 ~ "Up",
+      padj < alpha & log2FoldChange < 0 ~ "Down",
+      TRUE ~ "NS"
+    ),
+    negLog10 = -log10(padj)
+  )
+
+# Select top up- and down-regulated genes for labeling
+top_up <- volcano_df %>%
+  filter(status == "Up") %>%
+  slice_min(order_by = padj, n = 5)
+
+top_down <- volcano_df %>%
+  filter(status == "Down") %>%
+  slice_min(order_by = padj, n = 5)
+
+# Volcano plot
+ggplot(volcano_df, aes(x = log2FoldChange, y = negLog10)) +
+  geom_point(aes(color = status), alpha = 0.6, size = 1.8) +
+  geom_hline(yintercept = -log10(alpha), linetype = "dashed", color = "black") +
+  scale_color_manual(values = c("Up" = "#d73027", "Down" = "#4575b4", "NS" = "grey70")) +
+
+  # Add labels for top upregulated genes (red)
+  geom_text_repel(
+    data = top_up,
+    aes(label = gene),
+    color = "#d73027",
+    size = 3.3,
+    box.padding = 0.4,
+    point.padding = 0.3,
+    max.overlaps = 15,
+    segment.color = "grey50"
+  ) +
+
+  # Add labels for top downregulated genes (blue)
+  geom_text_repel(
+    data = top_down,
+    aes(label = gene),
+    color = "#4575b4",
+    size = 3.3,
+    box.padding = 0.4,
+    point.padding = 0.3,
+    max.overlaps = 15,
+    segment.color = "grey50"
+  ) +
+
+  # Titles and styling
+  labs(
+    title = "Volcano Plot",
+    subtitle = paste0("FDR < ", alpha),
+    x = "Expression difference (log2 Fold Change)",
+    y = expression(-log[10]("Adjusted P-value")),
+    color = "Regulation"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    legend.position = "right"
+  )
+
+```
+
+**Figure 7. Volcano plot of differentially expressed genes between the experimental and control samples.**
+The volcano plot shows the relationship between statistical significant -log10 adjusted p-value and expression change log2 fold change for all the genes analyzed using DESeq2. Each point represents a gene, where the red dots indicate significantly upregulated genes, the blue dots indicate significantly downregulated genes and the gray points represent non-significant (NS) genes. These NS genes are based on a false disover rate (FDR) threshold of padj less than 0.01. The dashed line at the bottom of the x-axis represented the FDR threshold line. 
+
+### Reactome Pathway enrichment, Replicate Figure 3F
+```{r echo=FALSE}
+library(ggplot2)
+library(dplyr)
+library(stringr)
+
+# Compute % of DE genes in category
+enrichr_res <- enrichr_res %>%
+  mutate(
+    Overlap_split = str_split(Overlap, "/"),
+    DE_in_pathway = as.numeric(map_chr(Overlap_split, 1)),
+    Total_in_pathway = as.numeric(map_chr(Overlap_split, 2)),
+    Percent_DE = (DE_in_pathway / Total_in_pathway) * 100
+  )
+
+# Filter and sort by significance
+top_enrichr <- enrichr_res %>%
+  arrange(`Adjusted P-value`) %>%
+  slice_head(n = 10) %>%
+  mutate(
+    Term = str_wrap(Term, width = 40),
+    negLogPadj = -log10(`Adjusted P-value`)
+  )
+
+ggplot(top_enrichr, aes(
+  x = Percent_DE,
+  y = fct_reorder(Term, Percent_DE),
+  fill = `Adjusted P-value`
+)) +
+  geom_col(width = 0.7) +
+  scale_fill_gradient(low = "red", high = "blue", name = "Adjusted p-value") +
+  labs(
+    title = "Reactome Enrichment",
+    subtitle = "Top enriched pathways (adjusted p < 0.05)",
+    x = "Percentage of DE genes in category (%)",
+    y = NULL
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5),
+    axis.text.y = element_text(size = 10),
+    legend.position = "right"
+  )
+
+```
+
+**Figure 8. Reactome pathway enrichment analysis of differentially expressed genes.**
+This bar plot summarized the top 10 signifcantly enriched pathways identified through the Reactome enrichment analysis. The x-axis represents the percentage of differentially expressed (DE) genes associated with each pathway. The color scale is the adjusted p-value with red color representing higher significance. 
+
+```{r echo=FALSE}
+colnames(enrichr_res)
+```
+
+```{r echo=FALSE}
+# Split DEGs into up- and downregulated genes
+# Results from FGSEA 
+padj_thresh <- 0.05
+
+up_genes <- res_named %>%
+  filter(!is.na(padj) & as.numeric(padj) < padj_thresh & log2FoldChange > 0) %>%
+  pull(gene_name)
+
+down_genes <- res_named %>%
+  filter(!is.na(padj) & as.numeric(padj) < padj_thresh & log2FoldChange < 0) %>%
+  pull(gene_name)
+
+cat("Upregulated genes:", length(up_genes), "\n")
+cat("Downregulated genes:", length(down_genes), "\n")
+
+writeLines(up_genes, "DEG_up_genes.txt")
+writeLines(down_genes, "DEG_down_genes.txt")
+
+
+```
+
+##### Session Info
+
+The session info function is one way we can attempt to be transparent about our
+environment management in R.This will print out a summary of the current packages installed in the environment.
+```{r, message=FALSE, warning=FALSE, results='hide', echo=FALSE}
+sessioninfo::session_info()
+```
+
+### Introduction 
+<p style="text-indent:30px; text-align:justify;">
+The study explored the role of the TYK2 gene, a key regulator of type I interferon signaling in pancreatic β-cell development and the connection of type 1 diabetes risk. Wild type (WT) and TYK2 knockout from human stem cells were analyzed at specific stages of human induced pluripotent stem cells pancreatic differentiation using RNA sequencing. My analysis focused on S5 endocrine precursor stage, which is where cells begin to commit to  β-cell lineage. Here, I compare WT and TYK2 knockout samples to assess transcriptional changes with the loss of TYK2. The bioinformatic analysis performed in this study included differential expression (DESeq2) and pathway enrichment (DAVID/Enrichr, GSEA) to identify pathways that were regulated by TYK2. This was done in order to understand how genes influence development signaling networks that contribute to diabetes susceptibility. 
+</p>
+### Methods
+
+<p style="text-indent:30px; text-align:justify;">
+The purpose of the project was to analyze RNA-seq data to identify the differential expressed genes and enriched biological pathways between the control and experimental samples. The data used in this analysis was derived from the publication “The type 1 diabetes gene TYK2 regulates B-cell development and its response to interferon -α”. The subset analyzed compared the wildtype (control) and TYK2 knockout (experimental) samples, each with three biological replicates per group (n = 3 control, n = 3 experimental). The analysis was done using Nextflow v24.04.1 and executed on the Shared Computing Cluster (SCC). Prebuilt singularity containers were provided for the class to ensure reproducibility and consistency in computational environments across all modules. Nextflow was executed using the -profile singularity cluster setting to ensure the usage of the correct container for each step. The final pipeline analysis consisted of quality control, alignment quantification, normalization, differential expression and enrichment analysis. 
+</p>
+
+<p style="text-indent:30px; text-align:justify;">
+Input data consisted of paired-end RNA-seq FASTQ files for both the control and experimental samples. The human reference genome GRCH28 and corresponding GTF annotation file were used for the alignment and gene annotation. FastQC v0.12.1 (ghcr.io/bf528/fastqc:latest) was run with default parameters, to evaluate sequence quality, GC content and adapter contamination. These results were then summarized using MultiQC v1.25 (ghcr.io/bf528/multiqc:latest) executed with the -f flag multiqc command to make a HTML report with the quality metrics. The quality control report showed high per base quality scores greater than Phred score of 30 for all sequencing runs and no adapter contamination. Thereby, all the samples were kept for further analysis. 
+</p>
+
+<p style="text-indent:30px; text-align:justify;">
+Read alignment was performed using STAR v2.7.11b (ghcr.io/bf528/fastqc:latest) which generated a genome index. The genome index was created using the following parameters: --runThreadN 16, --runMode genomeGenerate, --genomeDir star_index, --genomeFastaFiles genome.fa, and --sjdbGTFfile genes.gtf. This process was executed using a process_high label with 16 CPU with 64 GB of RAM and approximately took 30 minutes. The paired-end reads were were aligned to the indexed GRCh38 genome using STAR with the following parameters -runThreadN ${task.cpus}, --genomeDir ${genome_dir},--readFilesIn${reads.join(‘ ‘)}, --readFilesCommand zcat \, --outSAMtype BAM SortedbyCoordinate. For each sample, STAR generated a sorted BAM file and a log file that mapped the reads and gave an overall alignment rate.  Each alignment job was completed using a process_high label with 16 CPU with 64 GB of RAM. All other parameters were left at default option.
+</p>
+
+<p style="text-indent:30px; text-align:justify;">
+The mapping of the Ensemble gene IDs to the corresponding gene name was generated using a custom gtf_extract_ids Python script that executed within the pandas V2.2.3 (ghcr.io/bf528/star:latest). This python script parsed the GTF annotation file to produce a gene id text file that was linking Ensembl gene ID to the gene names. Gene quantification was performed using VERSE v0.1.5 (ghcr.io/bf528/verse:latest) with default parameters and -S flag to specify the stranded read orientation. The output exon text file contained the counts for all the annotated genes in each sample. Then the exon count files for each sample were merged into a single count matrix using the Merge_Count Python script. This python script was executed within the pandas V2.2.3 (ghcr.io/bf528/star:latest). The combined count matrix file was used as input for DESeq2 v1.46.0 in R for normalization and differential expression analysis. 
+</p>
+
+<p style="text-indent:30px; text-align:justify;">
+Low count genes were filtered to retain those with at least 10 read counts in two or more samples to minimize noise and retain genes with meaningful expression level. Out of 63,241 detected genes, 43,188 genes were removed and 20,123 genes remained after filtering to be used for further analysis. The filtering statistics were recovered in a summary CSV file. Normalization was performed using median-of-ratios methods in DESeq2 to adjust for the library size and any bias samples across. The differential expression was assessed using the Wald test in DESeq2 to compare the TYK2 knockout and WT conditions. Genes with an adjusted p-value below 0.05 were considered significantly differentially expressed. The results were ordered by the p-value of 0.05, and the top 10 most significant differentially expressed genes (DEGs) were graphed and visualized in a bar plot. To test for the functional enrichment analysis the significantly upregulated and downregulated gene lists were used to identify biological pathways. Significant genes were separated into different files of up and down regulated groups, and gene symbols were exported for Enrichr and FGSEA analysis. 
+</p>
+
+<p style="text-indent:30px; text-align:justify;">
+Pathway enrichment analysis was performed using Enrichr and FGSEA v1.32.4. A separate list of significantly upregulated and downregulated genes was generated to identify enriched biological pathways. For FGSEA, genes were ranked by log2 fold change and tested for enrichment against the MSigDB C2: Canonical Pathways. Genes were set using 10,000 permutations to estimate the normalized enrichment scores (NES). The following parameters were used minSize = 15, maxSize = 500 and nperm = 10000. Pathways with the adjusted p-value below 0.05 were considered significantly enriched. Enrichr analysis was also performed using the DEGs to identify overepresented pathways in the Reactome and KEGG databases. The final enrichment results were saved in a CSV file and visualized as a bar plot. Overall, the RNA-seq pipeline provided a reproducible workflow using containerized Nextflow modules. The combination of STAR, VERSE, and DESeq2 allowed for the robust identification of differentially expressed genes, while FGSEA and Enrichr revealed biologically relevant pathways consistent with those reported in the TYK2 study.
+</p>
+
+### Quality Control Evaluation 
+<p style="text-indent:30px; text-align:justify;">
+The MultiQC report integrated results from FastQC and STAR to evaluate the quality of raw sequencing reads and post alignment performance metrics. The FastQC results showed a high mean quality Phred score (Q > 30) across all reads, indicating excellent base-calling accuracy and minimal sequencing errors. The per-sequence GC content was approximately 50% and the average sequencing length was 100bp, showing consistency across all samples. A high duplication rate of 73 - 76% was observed, likely reflecting the presence of highly abundant transcripts and the deep sequencing depth of 100 million reads total per sample. No adapter contamination or overrepresented sequences were detected. All the FastQC modules passed the standard quality thresholds confirming that the raw reads were of high quality. A slight bias was observed towards the beginning of the reads, which is expected due to library preparation protocols. 
+</p>
+
+<p style="text-indent:30px; text-align:justify;">
+The post alignment quality metrics from STAR further support these findings. Across all samples, approximately 95-97% of reads successfully mapped to the GRCh38 reference genome, with 91-94% of the reads uniquely aligned. These results indicate highly efficient mapping with minimal contamination. Overall, these metrics demonstrate that the RNA-seq data are of high quality, consistent across samples, and reliable for downstream analysis. 
+</p>
+
+### Filtering the Counts Matrix
+
+<p style="text-indent:30px; text-align:justify;">
+Genes that had low expression levels were filtered out to minimize background noise and improve downstream differential expression analysis. Genes with fewer than 10 read counts in at least 2 samples were removed from the dataset. A total of 63,241 genes were found across all samples, of which 20,123 genes were retained and 42,118 genes were excluded after filtering. The Distribution of Counts Before Filter (Fig 1.) shows that most genes had very low counts near zero. After filtering, the Distribution of Counts After Filter (Fig 2.) displayed a more even centered spread,which showed highly expressed genes. Overall, this filtering process ensured that only genes with meaningful expression level across replicates were used for further downstream differential expression analysis.
+</p>
+ 
+
+### Differential Expression Analysis 
+
+<p style="text-indent:30px; text-align:justify;">
+Differential gene expression between the TYK2 knockout experimental group and WT control were analyzed using DESeq2 v1.46.0. Prior to the analysis, low count genes were filtered out to reduce background noise, leaving 20,123 genes for downstream analysis. The top 10 DEGs were ranked by the adjusted-value shown in Table 3. The genes include PNPO, PCDHGA10 and RPS4Y1 which all had high fold changes and highly significant adjusted p-values suggesting that the TYK2 knockout condition led to notable transcriptional changes.
+</p>
+
+<p style="text-indent:30px; text-align:justify;">
+Significantly DEGs were identified using a threshold adjusted p < 0.05 with a total of 813 genes identified as significantly differentially expressed. These genes were used for pathway enrichment analysis with Enrichr querying the KEGG 2021 Human database of canonical signaling and metabolic pathways. As shown in Figure 3, the top enriched pathways includes Maturity Onset Diabetes of the Young, ECM-receptor Interaction, p53 signaling pathway, and GABAergic synapse. These findings indicate that TYK2 knockout affects genes involved in metabolism, extracellular communication and cellular stress response, all of which are important in pancreatic cell function. 
+</p>
+
+<p style="text-indent:30px; text-align:justify;">
+To further characterize transcriptional changes, Gene Set Enrichment Analysis (GSEA) was performed using the FGSEA v1.32.4 package and the C2 Canonical Pathways dataset from MSigDB. Genes were ranked by the log2 fold change to identify both the upregulated and downregulated pathways (Fig 4.) The results revealed that the PID p53 downstream pathway and reactome assembly of collagen fibrils and other multimeric structures were upregulated. In contrast, the reactome neuronal system and reactome potassium channel were downregulated. This may suggest that the loss of TYK2 modulates multiple biological pathways by enhancing some while repressing others. 
+</p>
+
+<p style="text-indent:30px; text-align:justify;">
+Comparing the Enrichr and FGSEA analyses, showed overlapping pathways such as p53 signaling and metabolic regulation pathways. This suggests consistency between the overrepresentation and ranked based enrichment methods. The FGSEA does provide information about which pathways were upregulated or downregulated. The TYK2 knockout induces broad transcriptional reprogramming, affecting signal, metabolic, and differential pathways that play essential roles in pancreatic function. 
+</p> 
+
+### RNAseq Quality Control 
+
+<p style="text-indent:30px; text-align:justify;">
+The quality of the RNA-seq data was assessed after normalizing the raw counts using the regularized log (rlog) transformation in DESeq2. This transformation stabilizes variance across the range of expression values, making sampling more comparable. A principal component analysis (PCA) was then performed using the normalized counts to visualize the global expression differences between the samples (Fig 5.). The first principle component (PC1) accounted for 85% of the total variance while PC2 accounted for 10% of the total variance, effectively separating control and experimental groups into distinct clusters. One experimental sample appeared slightly shifted from its cluster which may reflect biological or technical variability. Overall, the clear separation between groups indicates strong biological differences between the two conditions and confirms success of normalization and experimental design.
+</p> 
+
+<p style="text-indent:30px; text-align:justify;">
+A sample-to-sample distant heatmap of RNA-seq data was created using the rlog- transformed count shown in Figure 6. The heatmap showed that biological replicates within the same condition cluster closely together, indicating high reproducibility among the samples. Control and experimental groups formed distinct clusters, further supporting the PCA findings.  Both PCA and heatmap confirm that the RNA-seq data was properly normalized and that the transcriptional differences observed between the control and TYK2 knockout samples were biologically significant for further downstream analysis. 
+</p> 
+
+### Replicate figure 3C and 3F 
+
+<p style="text-indent:30px; text-align:justify;">
+To replicate Figure 3C from the original study, “The type 1 diabetes gene TYK2 regulated β-cell development and its responses to inferon-α”, a volcano plot was generated using DESeq2 to visualize the distribution of DEGs between the experimental and control samples (Fig 7.) Each point in the plot represents an individual gene, with the x-axis showing the log2 fold change and the y-axis showing the -log10 adjusted p-value. The false discovery rate (FDR) threshold of 0.01 included 813 genes that were significantly differentially expressed with 465 genes downregulated and 348 genes upregulated. In comparison, the original study reported 319 upregulated genes and 412 downregulated genes, indicating that this analysis produced a 
+comparable number of significant DEGs. The slight differences may be attributed to variations in sequencing depth, normalization methods, and filtering criteria.
+</p> 
+
+<p style="text-indent:30px; text-align:justify;">
+Figure 3F from the original study was replicated using Reactome pathways enrichment analysis via Enrichr to identify biological processes most affected by differential expression (Figure 8). Figure 8 showed that the top enriched pathways are Maturity Onset Diabetes of the Young, p53 signaling, ECM-receptor interaction and the GABAergic synapse, all with adjusted p-values below 0.05. These findings suggest that the TYK2 knockout condition impacts cellular metabolism, structural integrity, and neural signaling. In the bar plot, pathway significance is presented by adjusted p-values, with red bars indicating more significant enrichment. These results align close with the original study which also identified enrichment in p53 and metabolic pathways. 
+</p> 
+
+<p style="text-indent:30px; text-align:justify;">
+There were some differences between my enrichment analysis and the original study findings. Both analyses identified p53 signaling as an important pathway involving cell cycle regulation but my analysis revealed enrichment in GABAergic synapse and ECM receptor interaction which were not reported in the paper. The differences could be due to variations in pathway databases if using Reactome or KEGG, the significance threshold, gene filtering criteria and dataset composition. While the original study analyzed a combined dataset, this project used only 6 samples. Additionally, variation may arise from differences in the reference genome built and STAR alignment version used during the process. 
+</p> 
+
+<p style="text-indent:30px; text-align:justify;">
+Overall, the results successfully reproduced the main biological trends observed in Figure 3C and 3F of the original study. This analysis demonstrates consistent upregulated and downregulated gene groups with the identification of similar enriched pathways. Although the exact number of significant genes and pathways differed, the findings confirm that TYK2 knockout induces broad transcriptional changes across multiple biological pathways, validating the robustness of the RNA-seq analysis pipeline used in this study. 
+</p> 
+
+

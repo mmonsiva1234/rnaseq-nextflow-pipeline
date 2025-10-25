@@ -1,0 +1,7 @@
+"sample","condition","replicate"
+"control_rep1","control",1
+"control_rep2","control",2
+"control_rep3","control",3
+"exp_rep1","experimental",1
+"exp_rep2","experimental",2
+"exp_rep3","experimental",3
